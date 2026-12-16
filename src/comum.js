@@ -10,10 +10,13 @@ export const HUB_PADRAO = "https://dragonbane-west-marches.web.app";
 
 export function registrarConfiguracoes() {
   game.settings.register(MOD, "chave", { scope: "client", config: false, type: String, default: "" });
+  // `client`, como a chave: no escopo `world` quem mexe nas configurações do
+  // mundo (o Assistente, por padrão) trocava o endereço, e o navegador do mestre
+  // passava a mandar a chave para outro servidor a cada 3 s.
   game.settings.register(MOD, "hub", {
     name: "Endereço do hub",
     hint: "Só mude se for testar com outro hub. A API da mesa é <hub>/api/mesa.",
-    scope: "world",
+    scope: "client",
     config: true,
     type: String,
     default: HUB_PADRAO,
@@ -31,12 +34,19 @@ export function excluidos() {
   return e.callId === cfg("callId") && Array.isArray(e.ids) ? e.ids : [];
 }
 
-/** Marca (ou desmarca) um herói como excluído da missão escolhida. */
-export async function marcarExcluido(heroId, excluir) {
-  const ids = new Set(excluidos());
-  if (excluir) ids.add(heroId);
-  else ids.delete(heroId);
-  await gravarCfg("excluidos", { callId: cfg("callId"), ids: [...ids] });
+/** Marca (ou desmarca) um herói como excluído da missão escolhida. Em fila:
+ *  apagar vários atores juntos (seleção ou a pasta) dispara um deleteActor por
+ *  ator ao mesmo tempo, e cada um lia a lista antiga — só o último ficava, e os
+ *  outros voltavam no ciclo seguinte. */
+let filaExcluidos = Promise.resolve();
+export function marcarExcluido(heroId, excluir) {
+  const gravar = async () => {
+    const ids = new Set(excluidos());
+    if (excluir) ids.add(heroId);
+    else ids.delete(heroId);
+    await gravarCfg("excluidos", { callId: cfg("callId"), ids: [...ids] });
+  };
+  return (filaExcluidos = filaExcluidos.then(gravar, gravar));
 }
 
 export const cfg = (k) => game.settings.get(MOD, k);
@@ -58,6 +68,18 @@ export function souGmAtivo() {
   return ativo ? ativo.isSelf : game.user?.isGM === true;
 }
 
+/** Chave que o hub recusou (401). O laço pausa por PAUSA_401_MS e tenta de novo
+ *  — um 401 também sai de uma falha passageira na conferência do papel no hub,
+ *  então parar de vez travava uma chave válida até recarregar a página. Conectar
+ *  com sucesso pela janela (/wm) solta na hora. */
+export const PAUSA_401_MS = 60_000;
+export const recusa = { chave: "", ate: 0, avisada: "" };
+export function chaveAceita() {
+  recusa.chave = "";
+  recusa.ate = 0;
+  recusa.avisada = "";
+}
+
 export class ErroDaMesa extends Error {
   constructor(message, status) {
     super(message);
@@ -72,6 +94,8 @@ export async function mesa(acao, corpo = {}, chave = cfg("chave")) {
     method: "POST",
     headers: { "content-type": "application/json", "x-wm-chave": chave },
     body: JSON.stringify({ acao, origem: "foundry", ...corpo }),
+    // Pedido travado seguraria a fila `umPorVez` daquela sincronização.
+    signal: AbortSignal.timeout?.(10_000),
   });
   const b = await r.json().catch(() => ({}));
   if (!r.ok) throw new ErroDaMesa(String(b.error ?? `O hub respondeu ${r.status}.`), r.status);

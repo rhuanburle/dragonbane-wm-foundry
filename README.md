@@ -5,6 +5,8 @@ Módulo para o mestre da campanha **Dragonbane West Marches** jogar no **própri
 - As **fichas dos heróis vêm do hub**. A ficha oficial mora lá; no Foundry fica uma cópia que se atualiza sozinha.
 - **PV e PD voltam para o hub**: dano no token ou na ficha do Foundry vale na ficha oficial.
 - O **mapa da região** é o mesmo de todos os mestres. O que você carimbar aqui aparece no hub, no Foundry dos outros mestres e no Owlbear.
+- **Pôr na cena**: os heróis da missão e os inimigos que você montou na **Mesa do Mestre** do hub viram tokens com um clique.
+- **Bestiário**: os monstros e PNJs do seu mundo vão para a Mesa do Mestre do hub, com PV, armadura e a tabela de ataques.
 
 > Joga no Owlbear Rodeo? Veja a [extensão do Owlbear](https://github.com/rhuanburle/dragonbane-wm-owlbear).
 
@@ -72,6 +74,30 @@ Herói caído, ou cuja ficha ainda não passou para o hub, aparece na mesa mas n
 
 ---
 
+## Pôr na cena (tokens com um clique)
+
+1. No hub, abra a **Mesa do Mestre** da missão (menu **Mesa** ou a página da missão) e monte os inimigos na aba **Inimigos**. A Mesa manda a lista ao Foundry sozinha, em poucos segundos.
+2. No Foundry, abra a cena do combate.
+3. Na janela do `/wm`, parte **Missão**, clique em **Pôr na cena**. Os heróis e os inimigos aparecem no meio da tela: heróis numa fileira, inimigos na de baixo.
+
+- **Heróis** entram ligados ao ator da pasta "West Marches": dano no token volta para o hub, como sempre. A arte é o recorte redondo da Mesa.
+- **Inimigos** usam o ator **do seu mundo** com o mesmo nome da criatura (sem diferenciar acento nem maiúscula; "Orc 2" usa o ator "Orc"), com a arte, o tamanho e a tabela de ataques que você montou. **Deixe os seus monstros no mundo**, com o nome em português igual ao da Mesa.
+- Se o mundo não tem a criatura, ela entra **só com nome e imagem** na pasta **"West Marches — Inimigos"**. O resto (PV, armadura, ataques), se quiser, preencha à mão.
+- Cada token leva o nome da Mesa ("Orc 1", "Orc 2"), para você saber quem é quem.
+- Chegou reforço? Adicione na Mesa e clique de novo: só entra quem ainda não está na cena.
+- É **só ida** para os inimigos: o dano neles no Foundry não volta para a Mesa.
+- Herói que ainda não chegou do hub (ou que você excluiu desta mesa) fica de fora, com um aviso.
+
+**Recorte da arte:** se o token cortou a cabeça, clique em **token** no cartão do herói ou do inimigo, na Mesa do hub, e ajuste. Vale para os próximos tokens dessa arte.
+
+---
+
+## Bestiário
+
+Na janela do `/wm`, **Enviar … monstro(s) e PNJ(s) ao hub** manda os monstros e PNJs do seu mundo (os traduzidos) para a aba Inimigos da Mesa do Mestre, de todos os mestres, com PV, armadura, Ferocidade, perícias e a tabela de ataques. Mandar de novo atualiza pelo nome. Inimigo já posto na Mesa guarda a ficha antiga: tire e ponha de novo.
+
+---
+
 ## Mapa da região
 
 1. Na janela do `/wm`, marque **"Ter o mapa da região neste mundo"**.
@@ -97,6 +123,9 @@ O módulo casa as perícias pelo **nome em português** (como no hub). Num mundo
 
 **"Não achei … neste mundo".**
 Ancestralidade, profissão ou item que não existe no seu mundo nem nos compêndios do sistema. O resto da ficha entra normalmente; o item entra como item comum, com o nome e o valor do hub.
+
+**O inimigo entrou só com nome e imagem, mas eu tenho o monstro no mundo.**
+O nome do ator precisa ser igual ao da criatura na Mesa (acento e maiúscula não importam). Renomeie o ator, apague o token e o ator da pasta "West Marches — Inimigos" e clique em **Pôr na cena** de novo.
 
 **Dois mestres no mesmo mundo?**
 Funciona. Só o **mestre ativo** (o primeiro logado) traz as fichas e desenha o mapa. Qualquer mestre com a chave pode carimbar.

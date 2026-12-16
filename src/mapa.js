@@ -5,7 +5,7 @@
 // vão para o hub e valem para todos os mestres e VTTs.
 import { hexGeom } from "../../../src/lib/hexgrid";
 import { ORDEM_DA_CAMADA, encaixarNoHex } from "../../../src/data/mapa/paleta";
-import { doSync, MOD, avisar, cfg, ehDoSync, gravarCfg, mesa, souGmAtivo, umPorVez } from "./comum.js";
+import { doSync, MOD, avisar, cfg, ehDoSync, gravarCfg, imagemValida, mesa, souGmAtivo, umPorVez } from "./comum.js";
 
 const NOME_DA_CENA = "Mapa da região (West Marches)";
 /** Tamanho do hex na cena do Foundry. O do hub é 42 (a cena "Ermos" original):
@@ -177,8 +177,12 @@ export const sincronizarMapa = umPorVez(async (forcar) => {
   conv = c;
   cenaDoHub = r.cena;
   carimbosDoHub = carimbos;
-  versaoAtual = r.versao;
-  if (!escreve) return;
+  // Quem escreve só guarda a versão DEPOIS de a cena ficar igual: se a escrita
+  // falhar, o próximo ciclo busca de novo em vez de ouvir "igual" para sempre.
+  if (!escreve) {
+    versaoAtual = r.versao;
+    return;
+  }
 
   const quero = desejados(c, r.cena, carimbos);
   const sair = { Tile: [], Drawing: [] };
@@ -193,13 +197,34 @@ export const sincronizarMapa = umPorVez(async (forcar) => {
     }
   }
   const entrar = { Tile: [], Drawing: [] };
-  for (const [id, d] of quero) if (!tem.has(id)) entrar[d.tipo].push(d.dados());
+  const recusadas = [];
+  for (const [id, d] of quero) {
+    if (tem.has(id)) continue;
+    const dados = d.dados();
+    // O Foundry recusa o LOTE inteiro por um Tile com link sem extensão de
+    // imagem (ex.: página do imgur): um carimbo assim deixava todos os carimbos
+    // novos de fora. Ele fica de fora sozinho, e o mestre é avisado uma vez.
+    if (d.tipo === "Tile" && !imagemValida(dados.texture?.src)) {
+      recusadas.push(id);
+      continue;
+    }
+    entrar[d.tipo].push(dados);
+  }
   for (const tipo of ["Tile", "Drawing"]) {
     if (sair[tipo].length) await cena.deleteEmbeddedDocuments(tipo, sair[tipo], doSync());
     if (entrar[tipo].length) await cena.createEmbeddedDocuments(tipo, entrar[tipo], doSync());
   }
-  desenhados = new Set(quero.keys());
+  desenhados = new Set([...quero.keys()].filter((id) => !recusadas.includes(id)));
+  versaoAtual = r.versao;
+  const novas = recusadas.filter((id) => !avisadas.has(id));
+  if (novas.length) {
+    novas.forEach((id) => avisadas.add(id));
+    avisar(`${novas.length} carimbo(s) do hub com imagem que o Foundry não abre (link sem .png/.jpg/.webp): ficaram de fora desta cena.`, "warn");
+  }
 });
+
+/** Carimbos com imagem recusada já avisados (o aviso não se repete a cada ciclo). */
+const avisadas = new Set();
 
 /** O mestre apagou um carimbo (Delete no Tile/Drawing): apaga no hub também.
  *  Limpeza em massa (muitos de uma vez) NÃO apaga nada no hub — seria fácil

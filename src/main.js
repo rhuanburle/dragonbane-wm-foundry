@@ -5,8 +5,8 @@
 //
 // Fonte em foundry/dragonbane-wm-mesa/src; `npm run build` empacota em
 // dist/foundry (module.json + module.zip) junto com o hub.
-import { MOD, cfg, registrarConfiguracoes, souGmAtivo } from "./comum.js";
-import { sincronizarFichas, vigiarExclusoes, vigiarPvPd } from "./fichas.js";
+import { MOD, PAUSA_401_MS, avisar, cfg, chaveAceita, recusa, registrarConfiguracoes, souGmAtivo } from "./comum.js";
+import { sincronizarFichas, vigiarAvanco, vigiarExclusoes, vigiarPvPd } from "./fichas.js";
 import { JanelaDaMesa } from "./janela.js";
 import { prepararCarimbo, sincronizarMapa, vigiarApagados } from "./mapa.js";
 
@@ -18,15 +18,40 @@ const MAPA_MS = 10_000;
 /** Uma volta do laço: falha de rede não para o laço (o próximo ciclo tenta de
  *  novo) e não vira aviso na tela a cada volta — o erro fica no console. */
 const ultimoErro = {};
+/** Aba do Foundry escondida: ninguém está olhando a mesa, então pergunta bem
+ *  menos. Cada volta das fichas custa leituras no hub, e uma sessão longa com o
+ *  mundo aberto em segundo plano estourava a cota grátis do dia. */
+const OCULTA_MS = { fichas: 30_000, mapa: 60_000 };
+const ultimaVolta = { fichas: 0, mapa: 0 };
+let avisouInativo = false;
 async function ciclo(nome) {
   if (!game.user.isGM || !cfg("chave")) return;
+  // Chave recusada (401): pausa em vez de bater na API calado a cada 3 s.
+  if (cfg("chave") === recusa.chave && Date.now() < recusa.ate) return;
+  if (document.hidden && Date.now() - ultimaVolta[nome] < OCULTA_MS[nome]) return;
+  ultimaVolta[nome] = Date.now();
   // fichas só no mestre ativo; o mapa todo mestre busca (só o ativo escreve)
+  if (nome === "fichas" && !souGmAtivo() && !avisouInativo) {
+    avisouInativo = true;
+    avisar(`${game.users.activeGM?.name ?? "outro mestre"} é o mestre ativo deste mundo: só ele sincroniza fichas e PV/PD com o hub. Se ele não tiver a chave, nada sincroniza.`, "warn");
+  }
   const fn = nome === "fichas" ? (souGmAtivo() ? sincronizarFichas : null) : sincronizarMapa;
   if (!fn) return;
   try {
     await fn();
     ultimoErro[nome] = "";
+    if (recusa.chave === cfg("chave")) chaveAceita();
   } catch (e) {
+    if (e.status === 401 && cfg("chave")) {
+      recusa.chave = cfg("chave");
+      recusa.ate = Date.now() + PAUSA_401_MS;
+      // Um aviso por chave, não um a cada tentativa.
+      if (recusa.avisada !== recusa.chave) {
+        recusa.avisada = recusa.chave;
+        avisar("o hub recusou a sua chave de mestre (gerada de novo ou revogada?). A mesa tenta de novo a cada minuto; se continuar, cole a chave atual com /wm.", "error");
+      }
+      return;
+    }
     if (e.message !== ultimoErro[nome]) console.warn(`${MOD} | ${nome}: ${e.message}`);
     ultimoErro[nome] = e.message;
   }
@@ -69,6 +94,7 @@ Hooks.on("getSceneControlButtons", (controls) => {
 Hooks.once("ready", () => {
   if (!game.user.isGM) return;
   vigiarPvPd();
+  vigiarAvanco();
   vigiarExclusoes();
   vigiarApagados();
   prepararCarimbo();

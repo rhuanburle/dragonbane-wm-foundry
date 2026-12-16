@@ -6,7 +6,7 @@
 // DIFERENÇA ao hub — nunca o valor final, para um dano marcado no hub segundos
 // antes não ser apagado por um Foundry atrasado. O resto (inventário, perícias,
 // condições) se mexe no hub; aqui é sobrescrito na próxima versão.
-import { doSync, MOD, avisar, cfg, ehDoSync, excluidos, imagemValida, marcarExcluido, mesa, souGmAtivo, umPorVez } from "./comum.js";
+import { doSync, MOD, avisar, cfg, ehDoSync, excluidos, gravarCfg, imagemValida, marcarExcluido, mesa, souGmAtivo, umPorVez } from "./comum.js";
 
 const PASTA = "West Marches";
 const PHYS = ["weapon", "armor", "helmet", "item"];
@@ -258,7 +258,9 @@ async function importar(h, ator, callId, antes) {
     delete sistema["system.hitPoints.value"];
     delete sistema["system.willPoints.value"];
   }
-  const dados = { ...sistema, [`flags.${MOD}.versao`]: comPvPd ? h.versao : null };
+  // `callId` fica no ator: a rolagem de avanço pode vir depois de a mesa
+  // esquecer a missão (encerrada no hub), e o hub precisa saber de qual foi.
+  const dados = { ...sistema, [`flags.${MOD}.versao`]: comPvPd ? h.versao : null, [`flags.${MOD}.callId`]: callId };
   if (ator.name !== h.nome) dados.name = h.nome;
   if (img && ator.img !== img) Object.assign(dados, { img, "prototypeToken.texture.src": img });
   await ator.update(dados, doSync());
@@ -269,12 +271,25 @@ async function importar(h, ator, callId, antes) {
   if (faltou.length) avisar(`${h.nome}: não achei ${faltou.join(", ")} neste mundo — o resto entrou.`, "warn");
 }
 
+/** heroId → último erro de importação já mostrado. */
+const avisosDeImportacao = new Map();
+
 /** Busca os heróis do chamado e deixa os atores iguais. */
 export const sincronizarFichas = umPorVez(async () => {
   const callId = cfg("callId");
   if (!callId || !cfg("chave") || !souGmAtivo()) return;
   const antes = mexidas;
   const r = await mesa("fichas", { callId });
+  if (r.chamado?.encerrado) {
+    // Missão encerrada no hub: esquece o chamado. Sem isto o mundo ficava preso a
+    // ele (o seletor mostra "— escolha —", que só lista os confirmados) e
+    // recriava os heróis apagados a cada ciclo.
+    if (cfg("callId") === callId) await gravarCfg("callId", "");
+    ultimaMesa = null;
+    avisar(`a missão "${r.chamado.titulo}" foi encerrada no hub: a mesa não traz mais os heróis dela.`);
+    Hooks.callAll(`${MOD}.mesa`, null);
+    return;
+  }
   ultimaMesa = r;
   const fora = new Set(excluidos());
   for (const h of r.herois ?? []) {
@@ -287,9 +302,12 @@ export const sincronizarFichas = umPorVez(async () => {
     }
     try {
       await importar(h, ator, callId, antes);
+      avisosDeImportacao.delete(h.id);
     } catch (e) {
       console.error(`${MOD} | importar ${h.nome}`, e);
-      avisar(`não deu para importar ${h.nome}: ${e.message}`, "error");
+      // O ciclo tenta de novo a cada 3 s: o mesmo erro aparece na tela uma vez só.
+      if (avisosDeImportacao.get(h.id) !== e.message) avisar(`não deu para importar ${h.nome}: ${e.message}`, "error");
+      avisosDeImportacao.set(h.id, e.message);
     }
   }
   Hooks.callAll(`${MOD}.mesa`, r);
@@ -316,16 +334,99 @@ export async function trazerDeVolta(heroId) {
   await sincronizarFichas();
 }
 
+// ---------------------------------------------------------------- avanço
+
+const ASSISTENTE = "dragonbane-campaign-assistant";
+
+/** Chave estável de uma rolagem do diário do assistente: o hub não aplica duas vezes. */
+const chaveDaRolagem = (ator, e) => `${ator.id}:${e?.timestamp ?? e?.date ?? e?.sessionNumber}`;
+
+/** Uma entrada do diário do assistente, no formato que a ação `avanco` do hub lê
+ *  (o mesmo que o dragonbane-wm-sync normaliza no mapping.js). */
+function entradaDoDiario(ator, e) {
+  const q = e?.questions ?? {};
+  return {
+    chave: chaveDaRolagem(ator, e),
+    date: typeof e?.date === "string" ? e.date : new Date(Number(e?.timestamp) || Date.now()).toISOString(),
+    marks: Number(e?.additionalMarks ?? 0) || 0,
+    questions: Object.entries(q)
+      .filter(([k, v]) => k !== "weakness" && (v === true || v === "true"))
+      .map(([k]) => k),
+    weakness: q.weakness && q.weakness !== "none" ? String(q.weakness) : "",
+    skills: (Array.isArray(e?.skillsAdvanced) ? e.skillsAdvanced : []).map((s) => ({
+      name: String(s?.skill ?? ""),
+      from: Number(s?.oldLevel ?? 0) || 0,
+      to: Number(s?.newLevel ?? 0) || 0,
+    })),
+  };
+}
+
+/** Manda ao hub as rolagens do diário ainda não confirmadas por ele. */
+async function mandarAvancos(ator, apagado = false) {
+  const heroId = ator.getFlag(MOD, "heroId");
+  const callId = conhecido.get(heroId)?.callId ?? ator.getFlag(MOD, "callId") ?? cfg("callId");
+  const diario = ator.getFlag(ASSISTENTE, "sessionHistory");
+  if (!heroId || !callId || !cfg("chave") || !Array.isArray(diario)) return;
+  // Primeira vez deste ator (módulo recém-atualizado): o diário antigo já foi
+  // acertado à mão no hub — só a rolagem que acabou de entrar (a última) vai.
+  const jaEnviadas = ator.getFlag(MOD, "avancosEnviados");
+  const enviadas = new Set(jaEnviadas ?? diario.slice(0, -1).map((e) => chaveDaRolagem(ator, e)));
+  for (const e of diario) {
+    const entrada = entradaDoDiario(ator, e);
+    if (enviadas.has(entrada.chave)) continue;
+    try {
+      const r = await mesa("avanco", { callId, charId: heroId, entrada });
+      enviadas.add(entrada.chave);
+      // ator já apagado não guarda nada (o hub não aplica a mesma rolagem duas vezes)
+      if (!apagado) await ator.setFlag(MOD, "avancosEnviados", [...enviadas].slice(-50));
+      if (r.subidas?.length)
+        avisar(`${ator.name}: avanço no hub — ${r.subidas.map((s) => `${s.name} ${s.from}→${s.to}`).join(", ")}.`);
+      else if (!r.repetida) avisar(`${ator.name}: sessão registrada no hub (nenhuma perícia subiu).`);
+    } catch (e2) {
+      avisar(`${ator.name}: o avanço não foi para o hub — ${e2.message}`, "error");
+      return;
+    }
+  }
+}
+
+/** O assistente de avanço gravou o fim de sessão num herói do hub: as perícias
+ *  que subiram vão para a ficha oficial. Sem isto o avanço ficava só no ator
+ *  espelho e sumia na reimportação seguinte. */
+export function vigiarAvanco() {
+  Hooks.on("updateActor", (ator, mudancas, options) => {
+    if (ehDoSync(options) || ator.isToken || !souGmAtivo()) return;
+    if (!mudancas.flags?.[ASSISTENTE] || !ator.getFlag(MOD, "heroId")) return;
+    void enviar(() => mandarAvancos(ator));
+  });
+  // A mesa costuma apagar os heróis do mundo ao fim da missão. Se algum envio
+  // falhou (rede, chave), esta é a última chance: o diário some com o ator.
+  Hooks.on("deleteActor", (ator, options) => {
+    if (ehDoSync(options) || !souGmAtivo() || !ator.getFlag(MOD, "heroId")) return;
+    if (!Array.isArray(ator.getFlag(ASSISTENTE, "sessionHistory"))) return;
+    void enviar(() => mandarAvancos(ator, true));
+  });
+}
+
 /** PV/PD mexidos no Foundry → a diferença vai para o hub. */
 export function vigiarPvPd() {
   Hooks.on("updateActor", (ator, mudancas, options) => {
     if (ehDoSync(options) || ator.isToken || !souGmAtivo()) return;
     const heroId = ator.getFlag(MOD, "heroId");
     const base = heroId && conhecido.get(heroId);
-    // herói de outra missão (o mestre trocou): o hub recusaria, nem tenta
-    if (!base || base.callId !== cfg("callId") || !cfg("chave")) return;
     const pv = foundry.utils.getProperty(mudancas, "system.hitPoints.value");
     const pd = foundry.utils.getProperty(mudancas, "system.willPoints.value");
+    // Herói desta missão que o laço ainda não buscou (mundo recém-aberto, ou este
+    // mestre acabou de virar o ativo): sem a base não há diferença a mandar. Antes
+    // o dano sumia calado e o ator ficava diferente do hub; agora a versão cai, o
+    // próximo ciclo traz o valor do hub, e o mestre sabe que precisa refazer.
+    if (heroId && !base && cfg("chave") && ator.getFlag(MOD, "callId") === cfg("callId")
+        && (typeof pv === "number" || typeof pd === "number")) {
+      void ator.update({ [`flags.${MOD}.versao`]: null }, doSync());
+      avisar(`${ator.name}: a mesa ainda está carregando este herói do hub. O PV/PD volta ao do hub em instantes — mexa de novo depois.`, "warn");
+      return;
+    }
+    // herói de outra missão (o mestre trocou): o hub recusaria, nem tenta
+    if (!base || base.callId !== cfg("callId") || !cfg("chave")) return;
     const corpo = {};
     if (typeof pv === "number" && pv !== base.pv) corpo.dpv = pv - base.pv;
     if (typeof pd === "number" && pd !== base.pd) corpo.dpd = pd - base.pd;
@@ -373,5 +474,8 @@ async function mandarPvPd(ator, heroId, callId, corpo) {
     avisar(`PV/PD de ${ator.name} não foram para o hub: ${e.message}`, "warn");
   } finally {
     pendentes.set(heroId, Math.max(0, (pendentes.get(heroId) ?? 1) - 1));
+    // Um ciclo que buscou a ficha ANTES desta resposta chegar não pode gravar o
+    // PV velho por cima: `livre()` compara `mexidas`, e ela muda aqui também.
+    mexidas++;
   }
 }

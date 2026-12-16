@@ -1,8 +1,10 @@
 // A janela do /wm: conectar a chave do mestre, escolher a missão e a paleta do
 // mapa. ApplicationV2 cru (sem Handlebars): existe do v12 ao v14 sem mudar.
 import { CREDITO_DA_ARTE, GRUPOS, PALETA, arteDaPeca } from "../../../src/data/mapa/paleta";
-import { MOD, avisar, cfg, excluidos, gravarCfg, hub, mesa } from "./comum.js";
+import { MOD, avisar, cfg, chaveAceita, excluidos, gravarCfg, hub, mesa } from "./comum.js";
 import { sincronizarFichas, trazerDeVolta, ultimaMesa } from "./fichas.js";
+import { enviarBestiario } from "./bestiario.js";
+import { porNaCenaComAviso } from "./cena.js";
 import { cenaDoMapa, escolherFerramenta, ferramentaAtual, ligarMapa, sincronizarMapa } from "./mapa.js";
 
 const esc = (s) =>
@@ -29,6 +31,8 @@ let quemSou = null;
 let erro = "";
 let aba = "floresta";
 let rot = 0;
+let enviandoBestiario = false;
+let porNaCenaAgora = false;
 
 export class JanelaDaMesa extends foundry.applications.api.ApplicationV2 {
   static DEFAULT_OPTIONS = {
@@ -58,6 +62,7 @@ export class JanelaDaMesa extends foundry.applications.api.ApplicationV2 {
     try {
       quemSou = await mesa("quemSou", {}, chave);
       erro = "";
+      chaveAceita(); // o laço volta na hora, mesmo que um 401 o tenha pausado
       if (chave !== cfg("chave")) await gravarCfg("chave", chave);
       void sincronizarFichas().catch(() => undefined);
     } catch (e) {
@@ -69,7 +74,7 @@ export class JanelaDaMesa extends foundry.applications.api.ApplicationV2 {
 
   async _renderHTML() {
     const div = document.createElement("div");
-    div.innerHTML = `<style>${CSS}</style>${this.#conexao()}${this.#missao()}${this.#mapa()}`;
+    div.innerHTML = `<style>${CSS}</style>${this.#conexao()}${this.#missao()}${this.#bestiario()}${this.#mapa()}`;
     return div;
   }
 
@@ -122,7 +127,19 @@ export class JanelaDaMesa extends foundry.applications.api.ApplicationV2 {
           : `<span class="muted">Nenhuma missão confirmada sua no hub. O mapa da região, abaixo, funciona mesmo assim.</span>`
       }
       ${callId ? (herois ? `<ul>${herois}</ul>` : `<span class="muted">Buscando os heróis…</span>`) : ""}
+      ${callId ? `<div class="linha"><button type="button" data-acao="porNaCena" ${porNaCenaAgora ? "disabled" : ""}>${porNaCenaAgora ? "Pondo…" : "Pôr na cena"}</button></div>
+      <span class="muted">Os heróis e os inimigos da Mesa do Mestre (hub) viram tokens no meio da cena aberta. O inimigo usa o ator deste mundo com o mesmo nome; sem ele, entra só com nome e imagem (pasta "West Marches — Inimigos"). Clicar de novo só põe quem falta.</span>` : ""}
       <span class="muted">Os heróis entram na pasta "West Marches" e se atualizam sozinhos a cada 3 s. PV e PD mexidos aqui voltam para o hub; o resto se mexe na ficha do hub. Excluir o ator tira o herói desta mesa até você trazê-lo de volta.</span>
+    </section>`;
+  }
+
+  #bestiario() {
+    if (!quemSou) return "";
+    const n = (game.actors?.contents ?? []).filter((a) => a.type === "monster" || a.type === "npc").length;
+    return `<section>
+      <h3>Bestiário</h3>
+      <div class="linha"><button type="button" data-acao="bestiario" ${enviandoBestiario || !n ? "disabled" : ""}>${enviandoBestiario ? "Enviando…" : `Enviar ${n} monstro(s) e PNJ(s) ao hub`}</button></div>
+      <span class="muted">Os monstros e PNJs deste mundo (os traduzidos) vão para a Mesa do Mestre do hub, com PV, armadura, Ferocidade e a tabela de ataques. Só mestres veem. Mandar de novo atualiza pelo nome.</span>
     </section>`;
   }
 
@@ -180,6 +197,26 @@ export class JanelaDaMesa extends foundry.applications.api.ApplicationV2 {
         .then(() => avisar("heróis atualizados."))
         .catch((err) => avisar(err.message, "error")),
     );
+    el.querySelector('[data-acao="porNaCena"]')?.addEventListener("click", async () => {
+      porNaCenaAgora = true;
+      this.render();
+      await porNaCenaComAviso();
+      porNaCenaAgora = false;
+      this.render();
+    });
+    el.querySelector('[data-acao="bestiario"]')?.addEventListener("click", async () => {
+      enviandoBestiario = true;
+      this.render();
+      try {
+        const n = await enviarBestiario();
+        if (n) avisar(`${n} criatura(s) no bestiário do hub.`);
+      } catch (err) {
+        avisar(err.message, "error");
+      } finally {
+        enviandoBestiario = false;
+        this.render();
+      }
+    });
     el.querySelector('[name="mapaLigado"]')?.addEventListener("change", (e) =>
       ligarMapa(e.target.checked)
         .catch((err) => avisar(err.message, "error"))

@@ -11,7 +11,7 @@ function registrarConfiguracoes() {
 	game.settings.register(MOD, "hub", {
 		name: "Endereço do hub",
 		hint: "Só mude se for testar com outro hub. A API da mesa é <hub>/api/mesa.",
-		scope: "world",
+		scope: "client",
 		config: true,
 		type: String,
 		default: HUB_PADRAO
@@ -43,15 +43,22 @@ function excluidos() {
 	const e = cfg("excluidos") ?? {};
 	return e.callId === cfg("callId") && Array.isArray(e.ids) ? e.ids : [];
 }
-/** Marca (ou desmarca) um herói como excluído da missão escolhida. */
-async function marcarExcluido(heroId, excluir) {
-	const ids = new Set(excluidos());
-	if (excluir) ids.add(heroId);
-	else ids.delete(heroId);
-	await gravarCfg("excluidos", {
-		callId: cfg("callId"),
-		ids: [...ids]
-	});
+/** Marca (ou desmarca) um herói como excluído da missão escolhida. Em fila:
+*  apagar vários atores juntos (seleção ou a pasta) dispara um deleteActor por
+*  ator ao mesmo tempo, e cada um lia a lista antiga — só o último ficava, e os
+*  outros voltavam no ciclo seguinte. */
+var filaExcluidos = Promise.resolve();
+function marcarExcluido(heroId, excluir) {
+	const gravar = async () => {
+		const ids = new Set(excluidos());
+		if (excluir) ids.add(heroId);
+		else ids.delete(heroId);
+		await gravarCfg("excluidos", {
+			callId: cfg("callId"),
+			ids: [...ids]
+		});
+	};
+	return filaExcluidos = filaExcluidos.then(gravar, gravar);
 }
 var cfg = (k) => game.settings.get(MOD, k);
 var gravarCfg = (k, v) => game.settings.set(MOD, k, v);
@@ -67,6 +74,21 @@ var ehDoSync = (options) => options?.[MOD]?.sync === true;
 function souGmAtivo() {
 	const ativo = game.users?.activeGM;
 	return ativo ? ativo.isSelf : game.user?.isGM === true;
+}
+/** Chave que o hub recusou (401). O laço pausa por PAUSA_401_MS e tenta de novo
+*  — um 401 também sai de uma falha passageira na conferência do papel no hub,
+*  então parar de vez travava uma chave válida até recarregar a página. Conectar
+*  com sucesso pela janela (/wm) solta na hora. */
+var PAUSA_401_MS = 6e4;
+var recusa = {
+	chave: "",
+	ate: 0,
+	avisada: ""
+};
+function chaveAceita() {
+	recusa.chave = "";
+	recusa.ate = 0;
+	recusa.avisada = "";
 }
 var ErroDaMesa = class extends Error {
 	constructor(message, status) {
@@ -87,7 +109,8 @@ async function mesa(acao, corpo = {}, chave = cfg("chave")) {
 			acao,
 			origem: "foundry",
 			...corpo
-		})
+		}),
+		signal: AbortSignal.timeout?.(1e4)
 	});
 	const b = await r.json().catch(() => ({}));
 	if (!r.ok) throw new ErroDaMesa(String(b.error ?? `O hub respondeu ${r.status}.`), r.status);
@@ -401,7 +424,8 @@ async function importar(h, ator, callId, antes) {
 	}
 	const dados = {
 		...sistema,
-		[`flags.${MOD}.versao`]: comPvPd ? h.versao : null
+		[`flags.${MOD}.versao`]: comPvPd ? h.versao : null,
+		[`flags.${MOD}.callId`]: callId
 	};
 	if (ator.name !== h.nome) dados.name = h.nome;
 	if (img && ator.img !== img) Object.assign(dados, {
@@ -414,12 +438,21 @@ async function importar(h, ator, callId, antes) {
 	if (criando) avisar(`${h.nome} chegou do hub (pasta "${PASTA}"). Dê a posse ao jogador se ele for mexer no token.`);
 	if (faltou.length) avisar(`${h.nome}: não achei ${faltou.join(", ")} neste mundo — o resto entrou.`, "warn");
 }
+/** heroId → último erro de importação já mostrado. */
+var avisosDeImportacao = /* @__PURE__ */ new Map();
 /** Busca os heróis do chamado e deixa os atores iguais. */
 var sincronizarFichas = umPorVez(async () => {
 	const callId = cfg("callId");
 	if (!callId || !cfg("chave") || !souGmAtivo()) return;
 	const antes = mexidas;
 	const r = await mesa("fichas", { callId });
+	if (r.chamado?.encerrado) {
+		if (cfg("callId") === callId) await gravarCfg("callId", "");
+		ultimaMesa = null;
+		avisar(`a missão "${r.chamado.titulo}" foi encerrada no hub: a mesa não traz mais os heróis dela.`);
+		Hooks.callAll(`${MOD}.mesa`, null);
+		return;
+	}
 	ultimaMesa = r;
 	const fora = new Set(excluidos());
 	for (const h of r.herois ?? []) {
@@ -431,9 +464,11 @@ var sincronizarFichas = umPorVez(async () => {
 		}
 		try {
 			await importar(h, ator, callId, antes);
+			avisosDeImportacao.delete(h.id);
 		} catch (e) {
 			console.error(`${MOD} | importar ${h.nome}`, e);
-			avisar(`não deu para importar ${h.nome}: ${e.message}`, "error");
+			if (avisosDeImportacao.get(h.id) !== e.message) avisar(`não deu para importar ${h.nome}: ${e.message}`, "error");
+			avisosDeImportacao.set(h.id, e.message);
 		}
 	}
 	Hooks.callAll(`${MOD}.mesa`, r);
@@ -457,15 +492,82 @@ async function trazerDeVolta(heroId) {
 	await marcarExcluido(heroId, false);
 	await sincronizarFichas();
 }
+var ASSISTENTE = "dragonbane-campaign-assistant";
+/** Chave estável de uma rolagem do diário do assistente: o hub não aplica duas vezes. */
+var chaveDaRolagem = (ator, e) => `${ator.id}:${e?.timestamp ?? e?.date ?? e?.sessionNumber}`;
+/** Uma entrada do diário do assistente, no formato que a ação `avanco` do hub lê
+*  (o mesmo que o dragonbane-wm-sync normaliza no mapping.js). */
+function entradaDoDiario(ator, e) {
+	const q = e?.questions ?? {};
+	return {
+		chave: chaveDaRolagem(ator, e),
+		date: typeof e?.date === "string" ? e.date : new Date(Number(e?.timestamp) || Date.now()).toISOString(),
+		marks: Number(e?.additionalMarks ?? 0) || 0,
+		questions: Object.entries(q).filter(([k, v]) => k !== "weakness" && (v === true || v === "true")).map(([k]) => k),
+		weakness: q.weakness && q.weakness !== "none" ? String(q.weakness) : "",
+		skills: (Array.isArray(e?.skillsAdvanced) ? e.skillsAdvanced : []).map((s) => ({
+			name: String(s?.skill ?? ""),
+			from: Number(s?.oldLevel ?? 0) || 0,
+			to: Number(s?.newLevel ?? 0) || 0
+		}))
+	};
+}
+/** Manda ao hub as rolagens do diário ainda não confirmadas por ele. */
+async function mandarAvancos(ator, apagado = false) {
+	const heroId = ator.getFlag(MOD, "heroId");
+	const callId = conhecido.get(heroId)?.callId ?? ator.getFlag("dragonbane-wm-mesa", "callId") ?? cfg("callId");
+	const diario = ator.getFlag(ASSISTENTE, "sessionHistory");
+	if (!heroId || !callId || !cfg("chave") || !Array.isArray(diario)) return;
+	const jaEnviadas = ator.getFlag(MOD, "avancosEnviados");
+	const enviadas = new Set(jaEnviadas ?? diario.slice(0, -1).map((e) => chaveDaRolagem(ator, e)));
+	for (const e of diario) {
+		const entrada = entradaDoDiario(ator, e);
+		if (enviadas.has(entrada.chave)) continue;
+		try {
+			const r = await mesa("avanco", {
+				callId,
+				charId: heroId,
+				entrada
+			});
+			enviadas.add(entrada.chave);
+			if (!apagado) await ator.setFlag(MOD, "avancosEnviados", [...enviadas].slice(-50));
+			if (r.subidas?.length) avisar(`${ator.name}: avanço no hub — ${r.subidas.map((s) => `${s.name} ${s.from}→${s.to}`).join(", ")}.`);
+			else if (!r.repetida) avisar(`${ator.name}: sessão registrada no hub (nenhuma perícia subiu).`);
+		} catch (e2) {
+			avisar(`${ator.name}: o avanço não foi para o hub — ${e2.message}`, "error");
+			return;
+		}
+	}
+}
+/** O assistente de avanço gravou o fim de sessão num herói do hub: as perícias
+*  que subiram vão para a ficha oficial. Sem isto o avanço ficava só no ator
+*  espelho e sumia na reimportação seguinte. */
+function vigiarAvanco() {
+	Hooks.on("updateActor", (ator, mudancas, options) => {
+		if (ehDoSync(options) || ator.isToken || !souGmAtivo()) return;
+		if (!mudancas.flags?.[ASSISTENTE] || !ator.getFlag("dragonbane-wm-mesa", "heroId")) return;
+		enviar(() => mandarAvancos(ator));
+	});
+	Hooks.on("deleteActor", (ator, options) => {
+		if (ehDoSync(options) || !souGmAtivo() || !ator.getFlag("dragonbane-wm-mesa", "heroId")) return;
+		if (!Array.isArray(ator.getFlag(ASSISTENTE, "sessionHistory"))) return;
+		enviar(() => mandarAvancos(ator, true));
+	});
+}
 /** PV/PD mexidos no Foundry → a diferença vai para o hub. */
 function vigiarPvPd() {
 	Hooks.on("updateActor", (ator, mudancas, options) => {
 		if (ehDoSync(options) || ator.isToken || !souGmAtivo()) return;
 		const heroId = ator.getFlag(MOD, "heroId");
 		const base = heroId && conhecido.get(heroId);
-		if (!base || base.callId !== cfg("callId") || !cfg("chave")) return;
 		const pv = foundry.utils.getProperty(mudancas, "system.hitPoints.value");
 		const pd = foundry.utils.getProperty(mudancas, "system.willPoints.value");
+		if (heroId && !base && cfg("chave") && ator.getFlag("dragonbane-wm-mesa", "callId") === cfg("callId") && (typeof pv === "number" || typeof pd === "number")) {
+			ator.update({ [`flags.${MOD}.versao`]: null }, doSync());
+			avisar(`${ator.name}: a mesa ainda está carregando este herói do hub. O PV/PD volta ao do hub em instantes — mexa de novo depois.`, "warn");
+			return;
+		}
+		if (!base || base.callId !== cfg("callId") || !cfg("chave")) return;
 		const corpo = {};
 		if (typeof pv === "number" && pv !== base.pv) corpo.dpv = pv - base.pv;
 		if (typeof pd === "number" && pd !== base.pd) corpo.dpd = pd - base.pd;
@@ -513,6 +615,7 @@ async function mandarPvPd(ator, heroId, callId, corpo) {
 		avisar(`PV/PD de ${ator.name} não foram para o hub: ${e.message}`, "warn");
 	} finally {
 		pendentes.set(heroId, Math.max(0, (pendentes.get(heroId) ?? 1) - 1));
+		mexidas++;
 	}
 }
 //#endregion
@@ -739,6 +842,259 @@ function encaixarNoHex(gridType, gridSize, ancora, px, py) {
 		}
 	}
 	return `${Math.round(melhor.x)}|${Math.round(melhor.y)}`;
+}
+//#endregion
+//#region foundry/dragonbane-wm-mesa/src/bestiario.js
+var LOTE = 60;
+/** HTML do Foundry → texto corrido. Os links de conteúdo (@UUID[…]{Rótulo},
+*  [[/r 1d6]]) viram só o rótulo/fórmula. */
+function semHtml(html) {
+	const limpo = String(html ?? "").replace(/<\/(p|div|li|h\d|tr)>|<br\s*\/?>/gi, "$& ");
+	return (new DOMParser().parseFromString(limpo, "text/html").body.textContent ?? "").replace(/@\w+\[[^\]]*\]\{([^}]*)\}/g, "$1").replace(/@\w+\[([^\]]*)\]/g, "$1").replace(/\[\[\/?\w*\s*([^\]]*)\]\]/g, "$1").replace(/\s+/g, " ").trim();
+}
+/** A tabela de ataques do monstro. O ator traduzido no mundo às vezes ainda
+*  aponta para a tabela do compêndio (em inglês): se houver no mundo uma tabela
+*  com o mesmo nome, ela vence. */
+async function tabelaDeAtaques(ator) {
+	const uuid = ator.system?.attackTable;
+	if (!uuid) return null;
+	const t = await fromUuid(uuid).catch(() => null);
+	if (!t) return null;
+	if (t.pack) return game.tables?.getName(t.name) ?? t;
+	return t;
+}
+/** Uma linha da tabela: no v12 o texto está em `text`; do v13 em diante, em
+*  `name` + `description`. */
+function textoDaLinha(r) {
+	const nome = semHtml(r.name ?? "");
+	const desc = semHtml(r.description ?? (r.name ? "" : r.text) ?? "");
+	if (nome && desc && !desc.startsWith(nome)) return `${nome}: ${desc}`;
+	return desc || nome;
+}
+/** Armadura como o sistema calcula (actor.getArmorValue): armadura e elmo
+*  usados (`rating`) e, no monstro, também `system.armor`. Sem tipo de dano,
+*  sem o bônus contra um tipo. Antes só o `system.armor` do monstro ia, e todo
+*  PNJ chegava ao hub com armadura 0. */
+function armaduraDe(ator) {
+	try {
+		const v = Number(ator.getArmorValue?.());
+		if (Number.isFinite(v)) return v;
+	} catch (e) {
+		console.warn(`[West Marches] armadura de ${ator.name}`, e);
+	}
+	return Number(ator.system?.armor) || 0;
+}
+async function criaturaDe(ator) {
+	const s = ator.system ?? {};
+	const itens = ator.items?.contents ?? [];
+	const base = {
+		tipo: ator.type,
+		nome: ator.name,
+		img: ator.img,
+		pv: s.hitPoints?.max ?? s.hitPoints?.value,
+		armadura: armaduraDe(ator),
+		movimento: s.movement?.base ?? s.movement?.value ?? null,
+		tracos: semHtml(s.traits || s.description),
+		habilidades: itens.filter((i) => i.type === "ability").map((i) => i.name),
+		pericias: itens.filter((i) => i.type === "skill" && Number(i.system?.value) > 0).map((i) => ({
+			nome: i.name,
+			valor: Number(i.system.value)
+		})),
+		armas: itens.filter((i) => i.type === "weapon").map((i) => ({
+			nome: i.name,
+			dano: String(i.system?.damage ?? ""),
+			alcance: String(i.system?.range ?? "")
+		}))
+	};
+	if (ator.type === "npc") {
+		const db = [s.damageBonus?.str?.value && `FOR ${s.damageBonus.str.value}`, s.damageBonus?.agl?.value && `AGL ${s.damageBonus.agl.value}`];
+		return {
+			...base,
+			pd: s.willPoints?.max ?? null,
+			ferocidade: 1,
+			danoBonus: db.filter(Boolean).join(" · ")
+		};
+	}
+	const t = await tabelaDeAtaques(ator);
+	const ataques = (t?.results?.contents ?? []).map((r) => ({
+		de: r.range?.[0],
+		ate: r.range?.[1],
+		texto: textoDaLinha(r)
+	})).filter((a) => a.texto);
+	return {
+		...base,
+		ferocidade: s.ferocity?.base ?? s.ferocity?.value ?? 1,
+		tamanho: s.size ?? "",
+		dado: String(t?.formula || "1d6").replace(/\s/g, ""),
+		ataques
+	};
+}
+/** Manda todos os monstros e PNJs do mundo. Devolve quantos o hub gravou. */
+async function enviarBestiario() {
+	const atores = (game.actors?.contents ?? []).filter((a) => a.type === "monster" || a.type === "npc");
+	if (!atores.length) {
+		avisar("nenhum monstro ou PNJ neste mundo para enviar.", "warn");
+		return 0;
+	}
+	const criaturas = [];
+	for (const a of atores) try {
+		criaturas.push(await criaturaDe(a));
+	} catch (e) {
+		console.warn(`[West Marches] bestiário: ${a.name}`, e);
+	}
+	let gravadas = 0;
+	for (let i = 0; i < criaturas.length; i += LOTE) {
+		const r = await mesa("bestiario", { criaturas: criaturas.slice(i, i + LOTE) });
+		gravadas += Number(r.gravadas ?? 0);
+	}
+	return gravadas;
+}
+//#endregion
+//#region foundry/dragonbane-wm-mesa/src/cena.js
+var PASTA_INIMIGOS = "West Marches — Inimigos";
+/** Sem acento e sem caixa: "Orc Guerreiro" acha "orc guerreiro". */
+var chave = (s) => String(s ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").trim().toLowerCase();
+async function pastaDosInimigos() {
+	return game.folders.find((p) => p.type === "Actor" && p.getFlag("dragonbane-wm-mesa", "pastaInimigos")) ?? await Folder.create({
+		name: PASTA_INIMIGOS,
+		type: "Actor",
+		color: "#7a2a1e",
+		flags: { ["dragonbane-wm-mesa"]: { pastaInimigos: true } }
+	});
+}
+/** O ator da criatura: o do mestre (monstro ou PNJ com o mesmo nome) vence o
+*  que este botão criou antes. Sem nenhum, cria um com nome e imagem. */
+async function atorDoInimigo(tipo, img, celulas, criados) {
+	const k = chave(tipo);
+	const candidatos = (game.actors?.contents ?? []).filter((a) => (a.type === "monster" || a.type === "npc") && chave(a.name) === k);
+	const achado = candidatos.find((a) => !a.getFlag("dragonbane-wm-mesa", "inimigoMinimo")) ?? candidatos[0];
+	if (achado) return achado;
+	if (criados.has(k)) return criados.get(k);
+	const arte = imagemValida(img) ? img : null;
+	const ator = await Actor.create({
+		name: tipo,
+		type: "monster",
+		folder: (await pastaDosInimigos()).id,
+		...arte ? { img: arte } : {},
+		prototypeToken: {
+			name: tipo,
+			actorLink: false,
+			width: celulas,
+			height: celulas,
+			...arte ? { texture: { src: arte } } : {}
+		},
+		flags: { [MOD]: { inimigoMinimo: true } }
+	});
+	criados.set(k, ator);
+	return ator;
+}
+/** Canto de cima à esquerda da casa onde cai o ponto (quadrado, hex ou sem grade). */
+function casa(x, y) {
+	const g = canvas.grid;
+	if (typeof g.getOffset === "function" && typeof g.getTopLeftPoint === "function") return g.getTopLeftPoint(g.getOffset({
+		x,
+		y
+	}));
+	return {
+		x,
+		y
+	};
+}
+/** Cria os tokens que faltam na cena aberta. */
+async function porNaCena() {
+	const cena = canvas?.scene;
+	if (!cena) throw new Error("abra uma cena antes.");
+	const callId = cfg("callId");
+	if (!callId) throw new Error("escolha a missão antes (/wm).");
+	const r = await mesa("cena", { callId });
+	const herois = r.herois ?? [];
+	const inimigos = r.inimigos ?? [];
+	const tokens = cena.tokens.contents;
+	const heroisNaCena = new Set(tokens.map((t) => t.actor?.getFlag(MOD, "heroId")).filter(Boolean));
+	const inimigosNaCena = new Set(tokens.map((t) => t.getFlag(MOD, "inimigo")).filter((m) => m?.callId === callId).map((m) => m.id));
+	const semAtor = [];
+	const fichas = [];
+	for (const h of herois) {
+		if (heroisNaCena.has(h.id)) continue;
+		const ator = game.actors.find((a) => a.getFlag(MOD, "heroId") === h.id);
+		if (!ator) {
+			semAtor.push(h.nome);
+			continue;
+		}
+		fichas.push({
+			ator,
+			linha: 0,
+			nome: h.nome,
+			img: imagemValida(h.img) ? h.img : null,
+			flags: {}
+		});
+	}
+	const criados = /* @__PURE__ */ new Map();
+	for (const i of inimigos) {
+		if (inimigosNaCena.has(i.id)) continue;
+		const celulas = Math.min(4, Math.max(1, Number(i.celulas) || 1));
+		const ator = await atorDoInimigo(i.tipo || String(i.nome ?? "").replace(/\s+\d+$/, "") || "Inimigo", i.img, celulas, criados);
+		fichas.push({
+			ator,
+			linha: 1,
+			nome: i.nome,
+			img: null,
+			flags: { [MOD]: { inimigo: {
+				callId,
+				id: i.id
+			} } }
+		});
+	}
+	const jaEstavam = herois.length + inimigos.length - fichas.length - semAtor.length;
+	if (!fichas.length) return {
+		postos: 0,
+		jaEstavam,
+		semAtor
+	};
+	const tam = canvas.grid.size || 100;
+	const meio = canvas.stage.pivot;
+	const dados = [];
+	const maiorHeroi = Math.max(1, ...fichas.filter((f) => f.linha === 0).map((f) => f.ator.prototypeToken?.width || 1));
+	const temHerois = fichas.some((f) => f.linha === 0);
+	for (const linha of [0, 1]) {
+		const daLinha = fichas.filter((f) => f.linha === linha);
+		if (!daLinha.length) continue;
+		const largura = daLinha.reduce((s, f) => s + (f.ator.prototypeToken?.width || 1) + 1, -1) * tam;
+		let x = meio.x - largura / 2;
+		const y = meio.y - tam / 2 + (linha === 1 && temHerois ? (maiorHeroi + 1) * tam : 0);
+		for (const f of daLinha) {
+			const lado = f.ator.prototypeToken?.width || 1;
+			const p = casa(x + tam / 2, y + tam / 2);
+			const obj = (await f.ator.getTokenDocument({
+				x: p.x,
+				y: p.y,
+				name: f.nome,
+				flags: f.flags
+			})).toObject();
+			if (f.img) obj.texture = {
+				...obj.texture,
+				src: f.img
+			};
+			dados.push(obj);
+			x += (lado + 1) * tam;
+		}
+	}
+	await cena.createEmbeddedDocuments("Token", dados);
+	return {
+		postos: dados.length,
+		jaEstavam,
+		semAtor
+	};
+}
+/** O botão: faz e avisa. */
+async function porNaCenaComAviso() {
+	try {
+		const { postos, jaEstavam, semAtor } = await porNaCena();
+		avisar(`${[postos ? `${postos} token(s) na cena` : "nada novo para pôr", jaEstavam ? `${jaEstavam} já estavam` : ""].filter(Boolean).join(". ")}.`);
+		if (semAtor.length) avisar(`${semAtor.join(", ")} ainda não chegou do hub (ou foi excluído desta mesa): ficou de fora.`, "warn");
+	} catch (e) {
+		avisar(e.message, "error");
+	}
 }
 new Intl.DateTimeFormat("en-GB", {
 	timeZone: "America/Sao_Paulo",
@@ -1055,8 +1411,10 @@ var sincronizarMapa = umPorVez(async (forcar) => {
 	conv = c;
 	cenaDoHub = r.cena;
 	carimbosDoHub = carimbos;
-	versaoAtual = r.versao;
-	if (!escreve) return;
+	if (!escreve) {
+		versaoAtual = r.versao;
+		return;
+	}
 	const quero = desejados(c, r.cena, carimbos);
 	const sair = {
 		Tile: [],
@@ -1074,13 +1432,30 @@ var sincronizarMapa = umPorVez(async (forcar) => {
 		Tile: [],
 		Drawing: []
 	};
-	for (const [id, d] of quero) if (!tem.has(id)) entrar[d.tipo].push(d.dados());
+	const recusadas = [];
+	for (const [id, d] of quero) {
+		if (tem.has(id)) continue;
+		const dados = d.dados();
+		if (d.tipo === "Tile" && !imagemValida(dados.texture?.src)) {
+			recusadas.push(id);
+			continue;
+		}
+		entrar[d.tipo].push(dados);
+	}
 	for (const tipo of ["Tile", "Drawing"]) {
 		if (sair[tipo].length) await cena.deleteEmbeddedDocuments(tipo, sair[tipo], doSync());
 		if (entrar[tipo].length) await cena.createEmbeddedDocuments(tipo, entrar[tipo], doSync());
 	}
-	desenhados = new Set(quero.keys());
+	desenhados = new Set([...quero.keys()].filter((id) => !recusadas.includes(id)));
+	versaoAtual = r.versao;
+	const novas = recusadas.filter((id) => !avisadas.has(id));
+	if (novas.length) {
+		novas.forEach((id) => avisadas.add(id));
+		avisar(`${novas.length} carimbo(s) do hub com imagem que o Foundry não abre (link sem .png/.jpg/.webp): ficaram de fora desta cena.`, "warn");
+	}
 });
+/** Carimbos com imagem recusada já avisados (o aviso não se repete a cada ciclo). */
+var avisadas = /* @__PURE__ */ new Set();
 /** O mestre apagou um carimbo (Delete no Tile/Drawing): apaga no hub também.
 *  Limpeza em massa (muitos de uma vez) NÃO apaga nada no hub — seria fácil
 *  demais um "limpar tiles" acabar com o mapa de todos os mestres. */
@@ -1245,6 +1620,8 @@ var quemSou = null;
 var erro = "";
 var aba = "floresta";
 var rot = 0;
+var enviandoBestiario = false;
+var porNaCenaAgora = false;
 var JanelaDaMesa = class JanelaDaMesa extends foundry.applications.api.ApplicationV2 {
 	static DEFAULT_OPTIONS = {
 		id: "wm-mesa",
@@ -1275,6 +1652,7 @@ var JanelaDaMesa = class JanelaDaMesa extends foundry.applications.api.Applicati
 		try {
 			quemSou = await mesa("quemSou", {}, chave);
 			erro = "";
+			chaveAceita();
 			if (chave !== cfg("chave")) await gravarCfg("chave", chave);
 			sincronizarFichas().catch(() => void 0);
 		} catch (e) {
@@ -1285,7 +1663,7 @@ var JanelaDaMesa = class JanelaDaMesa extends foundry.applications.api.Applicati
 	}
 	async _renderHTML() {
 		const div = document.createElement("div");
-		div.innerHTML = `<style>${CSS}</style>${this.#conexao()}${this.#missao()}${this.#mapa()}`;
+		div.innerHTML = `<style>${CSS}</style>${this.#conexao()}${this.#missao()}${this.#bestiario()}${this.#mapa()}`;
 		return div;
 	}
 	_replaceHTML(resultado, conteudo) {
@@ -1325,7 +1703,18 @@ var JanelaDaMesa = class JanelaDaMesa extends foundry.applications.api.Applicati
       <h3>Missão</h3>
       ${chamados.length ? `<div class="linha"><select name="callId"><option value="">— escolha —</option>${opcoes}</select><button type="button" data-acao="importar">Importar agora</button></div>` : `<span class="muted">Nenhuma missão confirmada sua no hub. O mapa da região, abaixo, funciona mesmo assim.</span>`}
       ${callId ? herois ? `<ul>${herois}</ul>` : `<span class="muted">Buscando os heróis…</span>` : ""}
+      ${callId ? `<div class="linha"><button type="button" data-acao="porNaCena" ${porNaCenaAgora ? "disabled" : ""}>${porNaCenaAgora ? "Pondo…" : "Pôr na cena"}</button></div>
+      <span class="muted">Os heróis e os inimigos da Mesa do Mestre (hub) viram tokens no meio da cena aberta. O inimigo usa o ator deste mundo com o mesmo nome; sem ele, entra só com nome e imagem (pasta "West Marches — Inimigos"). Clicar de novo só põe quem falta.</span>` : ""}
       <span class="muted">Os heróis entram na pasta "West Marches" e se atualizam sozinhos a cada 3 s. PV e PD mexidos aqui voltam para o hub; o resto se mexe na ficha do hub. Excluir o ator tira o herói desta mesa até você trazê-lo de volta.</span>
+    </section>`;
+	}
+	#bestiario() {
+		if (!quemSou) return "";
+		const n = (game.actors?.contents ?? []).filter((a) => a.type === "monster" || a.type === "npc").length;
+		return `<section>
+      <h3>Bestiário</h3>
+      <div class="linha"><button type="button" data-acao="bestiario" ${enviandoBestiario || !n ? "disabled" : ""}>${enviandoBestiario ? "Enviando…" : `Enviar ${n} monstro(s) e PNJ(s) ao hub`}</button></div>
+      <span class="muted">Os monstros e PNJs deste mundo (os traduzidos) vão para a Mesa do Mestre do hub, com PV, armadura, Ferocidade e a tabela de ataques. Só mestres veem. Mandar de novo atualiza pelo nome.</span>
     </section>`;
 	}
 	#mapa() {
@@ -1362,6 +1751,26 @@ var JanelaDaMesa = class JanelaDaMesa extends foundry.applications.api.Applicati
 		});
 		for (const b of el.querySelectorAll("[data-voltar]")) b.addEventListener("click", () => trazerDeVolta(b.dataset.voltar).then(() => this.render()).catch((err) => avisar(err.message, "error")));
 		el.querySelector("[data-acao=\"importar\"]")?.addEventListener("click", () => sincronizarFichas().then(() => avisar("heróis atualizados.")).catch((err) => avisar(err.message, "error")));
+		el.querySelector("[data-acao=\"porNaCena\"]")?.addEventListener("click", async () => {
+			porNaCenaAgora = true;
+			this.render();
+			await porNaCenaComAviso();
+			porNaCenaAgora = false;
+			this.render();
+		});
+		el.querySelector("[data-acao=\"bestiario\"]")?.addEventListener("click", async () => {
+			enviandoBestiario = true;
+			this.render();
+			try {
+				const n = await enviarBestiario();
+				if (n) avisar(`${n} criatura(s) no bestiário do hub.`);
+			} catch (err) {
+				avisar(err.message, "error");
+			} finally {
+				enviandoBestiario = false;
+				this.render();
+			}
+		});
 		el.querySelector("[name=\"mapaLigado\"]")?.addEventListener("change", (e) => ligarMapa(e.target.checked).catch((err) => avisar(err.message, "error")).finally(() => this.render()));
 		el.querySelector("[data-acao=\"abrirCena\"]")?.addEventListener("click", () => void cenaDoMapa()?.view());
 		el.querySelector("[data-acao=\"atualizarMapa\"]")?.addEventListener("click", () => sincronizarMapa(true).then(() => this.render()).catch((err) => avisar(err.message, "error")));
@@ -1407,14 +1816,43 @@ var MAPA_MS = 1e4;
 /** Uma volta do laço: falha de rede não para o laço (o próximo ciclo tenta de
 *  novo) e não vira aviso na tela a cada volta — o erro fica no console. */
 var ultimoErro = {};
+/** Aba do Foundry escondida: ninguém está olhando a mesa, então pergunta bem
+*  menos. Cada volta das fichas custa leituras no hub, e uma sessão longa com o
+*  mundo aberto em segundo plano estourava a cota grátis do dia. */
+var OCULTA_MS = {
+	fichas: 3e4,
+	mapa: 6e4
+};
+var ultimaVolta = {
+	fichas: 0,
+	mapa: 0
+};
+var avisouInativo = false;
 async function ciclo(nome) {
 	if (!game.user.isGM || !cfg("chave")) return;
+	if (cfg("chave") === recusa.chave && Date.now() < recusa.ate) return;
+	if (document.hidden && Date.now() - ultimaVolta[nome] < OCULTA_MS[nome]) return;
+	ultimaVolta[nome] = Date.now();
+	if (nome === "fichas" && !souGmAtivo() && !avisouInativo) {
+		avisouInativo = true;
+		avisar(`${game.users.activeGM?.name ?? "outro mestre"} é o mestre ativo deste mundo: só ele sincroniza fichas e PV/PD com o hub. Se ele não tiver a chave, nada sincroniza.`, "warn");
+	}
 	const fn = nome === "fichas" ? souGmAtivo() ? sincronizarFichas : null : sincronizarMapa;
 	if (!fn) return;
 	try {
 		await fn();
 		ultimoErro[nome] = "";
+		if (recusa.chave === cfg("chave")) chaveAceita();
 	} catch (e) {
+		if (e.status === 401 && cfg("chave")) {
+			recusa.chave = cfg("chave");
+			recusa.ate = Date.now() + PAUSA_401_MS;
+			if (recusa.avisada !== recusa.chave) {
+				recusa.avisada = recusa.chave;
+				avisar("o hub recusou a sua chave de mestre (gerada de novo ou revogada?). A mesa tenta de novo a cada minuto; se continuar, cole a chave atual com /wm.", "error");
+			}
+			return;
+		}
 		if (e.message !== ultimoErro[nome]) console.warn(`${MOD} | ${nome}: ${e.message}`);
 		ultimoErro[nome] = e.message;
 	}
@@ -1453,6 +1891,7 @@ Hooks.on("getSceneControlButtons", (controls) => {
 Hooks.once("ready", () => {
 	if (!game.user.isGM) return;
 	vigiarPvPd();
+	vigiarAvanco();
 	vigiarExclusoes();
 	vigiarApagados();
 	prepararCarimbo();
